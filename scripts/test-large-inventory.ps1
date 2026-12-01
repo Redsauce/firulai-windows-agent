@@ -1,3 +1,4 @@
+param([string]$ExportTransport)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $output = Join-Path ([IO.Path]::GetTempPath()) ('rsagent-large-inventory-' + [Guid]::NewGuid().ToString('N') + '.exe')
@@ -10,6 +11,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Large inventory test compilation failed' }
     & $output
     if ($LASTEXITCODE -ne 0) { throw 'Large inventory tests failed' }
+    if ($ExportTransport) {
+        & $output --export-transport $ExportTransport
+        if ($LASTEXITCODE -ne 0) { throw 'Transport fixture export failed' }
+    }
 }
 finally {
     if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output }

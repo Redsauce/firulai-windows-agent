@@ -159,9 +159,10 @@ namespace RsAgent
                 }
             }
 
+            var fileMeasurements = new FileMeasurementBudget();
             foreach (var application in applicationRecords)
             {
-                foreach (var library in CollectApplicationLibraries(application.InstallDirectory))
+                foreach (var library in CollectApplicationLibrariesWithBudget(application.InstallDirectory, fileMeasurements))
                 {
                     AddComponent(
                         inventory.Components,
@@ -829,6 +830,58 @@ namespace RsAgent
 
         private static IEnumerable<Dictionary<string, string>> CollectApplicationLibraries(string root)
         {
+            return CollectApplicationLibrariesWithBudget(root, new FileMeasurementBudget());
+        }
+
+        internal sealed class FileMeasurementBudget
+        {
+            private long remainingBytes;
+            private int remainingFiles;
+            private readonly long milliseconds;
+            private readonly Stopwatch elapsed = Stopwatch.StartNew();
+
+            internal FileMeasurementBudget(long bytes = 96 * 1024 * 1024, int files = 256, long milliseconds = 2000)
+            {
+                remainingBytes = bytes;
+                remainingFiles = files;
+                this.milliseconds = milliseconds;
+            }
+
+            internal Dictionary<string, string> Measure(System.IO.Stream stream, DateTime modifiedUtc)
+            {
+                var result = new Dictionary<string, string>();
+                if (remainingFiles <= 0 || elapsed.ElapsedMilliseconds >= milliseconds ||
+                    stream.Length > Math.Min(8 * 1024 * 1024, remainingBytes)) return result;
+                remainingFiles--;
+                var expected = stream.Length;
+                long count = 0;
+                using (var hash = System.Security.Cryptography.SHA256.Create())
+                {
+                    var buffer = new byte[65536];
+                    while (true)
+                    {
+                        if (elapsed.ElapsedMilliseconds >= milliseconds) return result;
+                        var read = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, expected - count + 1));
+                        if (read == 0) break;
+                        count += read;
+                        remainingBytes -= read;
+                        if (count > expected || remainingBytes < 0) return result;
+                        hash.TransformBlock(buffer, 0, read, buffer, 0);
+                    }
+                    if (count != expected || stream.Length != expected) return result;
+                    hash.TransformFinalBlock(new byte[0], 0, 0);
+                    result["file_sha256"] = BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant();
+                }
+                result["file_size_bytes"] = count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                result["file_mtime_utc"] = modifiedUtc.ToString("o", System.Globalization.CultureInfo.InvariantCulture);
+                result["file_observed_at"] = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc))
+                    .TotalSeconds.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                return result;
+            }
+        }
+
+        private static IEnumerable<Dictionary<string, string>> CollectApplicationLibrariesWithBudget(string root, FileMeasurementBudget measurements)
+        {
             var results = new List<Dictionary<string, string>>();
             if (!IsApplicationDirectory(root)) return results;
             var pending = new Stack<string>();
@@ -846,23 +899,34 @@ namespace RsAgent
                     {
                         try
                         {
-                            var info = FileVersionInfo.GetVersionInfo(file);
-                            string versionSource;
-                            var version = SelectFileMetadataVersion(info.ProductVersion, info.FileVersion, out versionSource);
-                            if (string.IsNullOrWhiteSpace(version)) continue;
-                            var name = FirstNonEmpty(info.OriginalFilename, System.IO.Path.GetFileName(file));
-                            results.Add(new Dictionary<string, string>
+                            if ((System.IO.File.GetAttributes(file) & System.IO.FileAttributes.ReparsePoint) != 0) continue;
+                            // A read-only shared handle prevents writes/deletion while
+                            // version metadata and bytes of this file are observed.
+                            using (var stream = new System.IO.FileStream(file, System.IO.FileMode.Open,
+                                System.IO.FileAccess.Read, System.IO.FileShare.Read))
                             {
-                                { "name", name.Trim() }, { "version", version.Trim() },
-                                { "source_path", System.IO.Path.GetFullPath(file) },
-                                { "original_filename", info.OriginalFilename ?? "" },
-                                { "product_name", info.ProductName ?? "" },
-                                { "company_name", info.CompanyName ?? "" },
-                                { "product_version", info.ProductVersion ?? "" },
-                                { "file_version", info.FileVersion ?? "" },
-                                { "name_source", string.IsNullOrWhiteSpace(info.OriginalFilename) ? "FileName" : "OriginalFilename" },
-                                { "version_source", versionSource }
-                            });
+                                var modified = System.IO.File.GetLastWriteTimeUtc(file);
+                                var info = FileVersionInfo.GetVersionInfo(file);
+                                string versionSource;
+                                var version = SelectFileMetadataVersion(info.ProductVersion, info.FileVersion, out versionSource);
+                                if (string.IsNullOrWhiteSpace(version)) continue;
+                                var name = FirstNonEmpty(info.OriginalFilename, System.IO.Path.GetFileName(file));
+                                var observation = new Dictionary<string, string>
+                                {
+                                    { "name", name.Trim() }, { "version", version.Trim() },
+                                    { "source_path", System.IO.Path.GetFullPath(file) },
+                                    { "original_filename", info.OriginalFilename ?? "" },
+                                    { "product_name", info.ProductName ?? "" },
+                                    { "company_name", info.CompanyName ?? "" },
+                                    { "product_version", info.ProductVersion ?? "" },
+                                    { "file_version", info.FileVersion ?? "" },
+                                    { "name_source", string.IsNullOrWhiteSpace(info.OriginalFilename) ? "FileName" : "OriginalFilename" },
+                                    { "version_source", versionSource }
+                                };
+                                foreach (var field in measurements.Measure(stream, modified)) observation[field.Key] = field.Value;
+                                if (System.IO.File.GetLastWriteTimeUtc(file) != modified) continue;
+                                results.Add(observation);
+                            }
                         }
                         catch { }
                     }
