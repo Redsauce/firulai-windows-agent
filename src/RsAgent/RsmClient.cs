@@ -26,7 +26,7 @@ namespace RsAgent
             var payload = serializer.Serialize(new Dictionary<string, object>
             {
                 { "itemTypeID", "191" },
-                { "propertyIDs", new[] { "1780", "1751", "1972", "1785", "1752", "1749", "1750" } },
+                { "propertyIDs", new[] { "1780", "1751", "1972", "1785", "1752", "1754", "1749", "1750" } },
                 { "translateIDs", false },
                 { "filterRules", new[] { new Dictionary<string, string>
                     { { "propertyID", "1780" }, { "value", config.Uuid }, { "operation", "=" } } } }
@@ -125,7 +125,9 @@ namespace RsAgent
             var serializer = InventoryCollector.CreateInventorySerializer();
             var inventory = serializer.Deserialize<Dictionary<string, object>>(inventoryJson);
             inventory["RStoken"] = config.Token;
-            await SendEventAsync(config, "newServerData", PrepareInventoryTransport(serializer.Serialize(inventory))).ConfigureAwait(false);
+            await InventoryUpload.SendAsync(config, serializer.Serialize(inventory), async payload => {
+                await SendEventAsync(config, "newServerData", payload).ConfigureAwait(false);
+            }).ConfigureAwait(false);
         }
 
         // Receiver must support this versioned envelope before publishing this agent.
@@ -136,16 +138,8 @@ namespace RsAgent
             if (raw.Length > 64 * 1024 * 1024)
                 throw new InvalidOperationException("Inventory exceeds the 64 MiB uncompressed transport limit.");
             if (raw.Length < 1024 * 1024) return json;
-            byte[] compressed;
-            using (var output = new MemoryStream())
-            {
-                using (var gzip = new GZipStream(output, CompressionMode.Compress, true))
-                    gzip.Write(raw, 0, raw.Length);
-                compressed = output.ToArray();
-            }
-            string digest;
-            using (var sha = SHA256.Create())
-                digest = BitConverter.ToString(sha.ComputeHash(raw)).Replace("-", "").ToLowerInvariant();
+            var compressed = InventoryUpload.Compress(raw);
+            var digest = InventoryUpload.Hash(raw);
             var envelope = InventoryCollector.CreateInventorySerializer().Serialize(new Dictionary<string, object>
             {
                 { "inventory_transport", "gzip-base64-v1" },

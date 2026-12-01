@@ -49,6 +49,15 @@ jobs:
           }
           "tag=$env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Test inventory transport and upgrade compatibility
+        shell: pwsh
+        run: |
+          ./scripts/test-inventory-fragments.ps1
+          ./scripts/test-large-inventory.ps1
+          ./scripts/test-api-redirects.ps1
+          ./scripts/test-upgrade.ps1
+          ./scripts/test-installer-startup.ps1
+          ./scripts/test-installer-endpoint.ps1
       - name: Build agent
         shell: pwsh
         run: |
@@ -195,3 +204,24 @@ jobs:
           } else {
             Write-Warning 'Silent install/uninstall test awaits VERIFY_UUID and VERIFY_TOKEN.'
           }
+  verify_upgrade:
+    needs: verify_artifact
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.include_update_manifest && 'signed-firulai-release' || 'signed-firulai-installer' }}
+          path: dist
+      - name: Exercise signed installer with blocked executable on isolated host
+        shell: pwsh
+        run: ./scripts/test-isolated-upgrade.ps1 -InstallerPath dist/FirulaiAgent.exe
+      - name: Preserve isolated upgrade acceptance logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolated-upgrade-acceptance
+          path: upgrade-acceptance-logs/
+          if-no-files-found: ignore
